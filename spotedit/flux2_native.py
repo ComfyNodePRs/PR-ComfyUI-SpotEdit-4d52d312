@@ -9,7 +9,7 @@ from einops import rearrange
 
 import comfy.ldm.flux.model
 import comfy.ldm.flux.math as flux_math
-from comfy.ldm.flux.layers import apply_mod
+from comfy.ldm.flux.layers import apply_mod, timestep_embedding
 
 from .state import SpotEditRunState
 
@@ -66,6 +66,28 @@ class Flux2KVMetadata:
 class Flux2KVCache:
     metadata: Flux2KVMetadata
     layers: tuple[Flux2LayerKV, ...]
+
+
+@dataclass(frozen=True)
+class Flux2SparseDoubleStats:
+    generated_tokens: int
+    active_generated_tokens: int
+    reference_tokens: int
+    img_in_tokens: int
+    image_qkv_tokens: tuple[int, ...]
+    image_projection_tokens: tuple[int, ...]
+    image_mlp_tokens: tuple[int, ...]
+    query_lengths: tuple[int, ...]
+    key_value_lengths: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Flux2SparseDoubleResult:
+    text_hidden: torch.Tensor
+    active_image_hidden: torch.Tensor
+    active_indices: torch.Tensor
+    candidate_cache: Flux2KVCache
+    stats: Flux2SparseDoubleStats
 
 
 @dataclass(frozen=True)
@@ -311,6 +333,228 @@ def _single_block_full_with_cache(
     return {"img": img}
 
 
+def _normalize_active_indices(
+    active_indices,
+    generated_token_count: int,
+    device: torch.device,
+) -> torch.Tensor:
+    if isinstance(active_indices, torch.Tensor):
+        if active_indices.ndim != 1 or active_indices.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError(
+                "SpotEdit active generated indices must be a one-dimensional integer tensor."
+            )
+        values = active_indices.detach().cpu().tolist()
+    else:
+        values = list(active_indices)
+    if not values:
+        raise ValueError("SpotEdit sparse double blocks require at least one active generated token.")
+    if any(isinstance(value, bool) or not isinstance(value, int) for value in values):
+        raise ValueError("SpotEdit active generated indices must contain only integers.")
+    if values != sorted(values) or len(values) != len(set(values)):
+        raise ValueError("SpotEdit active generated indices must be sorted and unique.")
+    if values[0] < 0 or values[-1] >= generated_token_count:
+        raise ValueError(
+            "SpotEdit active generated indices are outside the generated token range; "
+            f"range=[0,{generated_token_count}), observed {values}."
+        )
+    return torch.tensor(values, device=device, dtype=torch.long)
+
+
+def _validate_sparse_accepted_cache(
+    model,
+    prepared: Flux2FullPassInputs,
+    x: torch.Tensor,
+    context: torch.Tensor,
+    ref_latents,
+    run_state: SpotEditRunState,
+    reference_method: str,
+) -> Flux2KVCache:
+    accepted = run_state.accepted_cache
+    if not isinstance(accepted, Flux2KVCache):
+        raise ValueError("SpotEdit sparse double blocks require an accepted full K/V cache.")
+    metadata = accepted.metadata
+    observed_profile = (
+        model.hidden_size,
+        model.num_heads,
+        len(model.double_blocks),
+        len(model.single_blocks),
+    )
+    observed_references = tuple(
+        (int(reference.shape[-2]), int(reference.shape[-1]))
+        for reference in (ref_latents or ())
+    )
+    failures = []
+    checks = (
+        (metadata.run_id == run_state.run_id, "run identity"),
+        (metadata.model_id == id(model), "model identity"),
+        (metadata.model_profile == observed_profile, "model profile"),
+        (metadata.batch == x.shape[0], "batch"),
+        (metadata.dtype == x.dtype, "dtype"),
+        (metadata.device == x.device, "device"),
+        (metadata.text_token_count == context.shape[1], "text token count"),
+        (metadata.generated_token_count == prepared.generated_token_count, "generated token count"),
+        (metadata.reference_token_counts == prepared.reference_token_counts, "reference token counts"),
+        (
+            metadata.generated_geometry
+            == (prepared.generated_height, prepared.generated_width),
+            "generated geometry",
+        ),
+        (metadata.reference_geometries == observed_references, "reference geometry"),
+        (metadata.reference_method == reference_method, "reference placement"),
+        (metadata.source_shape == run_state.source_shape, "source shape"),
+        (
+            metadata.source_id == run_state.run_metadata.get("source_id"),
+            "source identity",
+        ),
+        (torch.equal(metadata.image_ids, prepared.image_ids), "image positional IDs"),
+        (torch.equal(metadata.text_ids, prepared.text_ids), "text positional IDs"),
+    )
+    failures.extend(name for matches, name in checks if not matches)
+    expected_layers = len(model.double_blocks) + len(model.single_blocks)
+    if len(accepted.layers) != expected_layers:
+        failures.append("layer count")
+    if failures:
+        raise ValueError(
+            "SpotEdit accepted K/V cache is incompatible with the sparse call: "
+            + ", ".join(failures)
+            + "."
+        )
+    return accepted
+
+
+def _sparse_double_block(
+    block,
+    img: torch.Tensor,
+    txt: torch.Tensor,
+    vec,
+    query_pe: torch.Tensor,
+    attn_mask,
+    transformer_options,
+    accepted_layer: Flux2LayerKV,
+    text_tokens: int,
+    active_indices: torch.Tensor,
+    block_index: int,
+    stats: dict[str, list[int]],
+    modulation_dims_img=None,
+    modulation_dims_txt=None,
+):
+    if block.modulation:
+        img_mod1, img_mod2 = block.img_mod(vec)
+        txt_mod1, txt_mod2 = block.txt_mod(vec)
+    else:
+        (img_mod1, img_mod2), (txt_mod1, txt_mod2) = vec
+    transformer_patches = transformer_options.get("patches", {})
+    extra_options = transformer_options.copy()
+
+    img_modulated = apply_mod(
+        block.img_norm1(img),
+        1 + img_mod1.scale,
+        img_mod1.shift,
+        modulation_dims_img,
+    )
+    img_qkv = block.img_attn.qkv(img_modulated)
+    stats["image_qkv_tokens"].append(img_qkv.shape[1])
+    img_q, img_k, img_v = img_qkv.view(
+        img_qkv.shape[0], img_qkv.shape[1], 3, block.num_heads, -1
+    ).permute(2, 0, 3, 1, 4)
+    img_q, img_k = block.img_attn.norm(img_q, img_k, img_v)
+
+    txt_modulated = apply_mod(
+        block.txt_norm1(txt),
+        1 + txt_mod1.scale,
+        txt_mod1.shift,
+        modulation_dims_txt,
+    )
+    txt_qkv = block.txt_attn.qkv(txt_modulated)
+    txt_q, txt_k, txt_v = txt_qkv.view(
+        txt_qkv.shape[0], txt_qkv.shape[1], 3, block.num_heads, -1
+    ).permute(2, 0, 3, 1, 4)
+    txt_q, txt_k = block.txt_attn.norm(txt_q, txt_k, txt_v)
+
+    q = torch.cat((txt_q, img_q), dim=2)
+    fresh_k = torch.cat((txt_k, img_k), dim=2)
+    fresh_v = torch.cat((txt_v, img_v), dim=2)
+    extra_options["img_slice"] = [text_tokens, text_tokens + img.shape[1]]
+    for patch in transformer_patches.get("attn1_patch", ()):
+        output = patch(
+            q,
+            fresh_k,
+            fresh_v,
+            pe=query_pe,
+            attn_mask=attn_mask,
+            extra_options=extra_options,
+        )
+        q = output.get("q", q)
+        fresh_k = output.get("k", fresh_k)
+        fresh_v = output.get("v", fresh_v)
+        query_pe = output.get("pe", query_pe)
+        attn_mask = output.get("attn_mask", attn_mask)
+
+    q = flux_math.apply_rope1(q, query_pe)
+    fresh_k = flux_math.apply_rope1(fresh_k, query_pe)
+    full_k = accepted_layer.key.detach().clone()
+    full_v = accepted_layer.value.detach().clone()
+    full_k[:, :, :text_tokens] = fresh_k[:, :, :text_tokens]
+    full_v[:, :, :text_tokens] = fresh_v[:, :, :text_tokens]
+    global_active = active_indices + text_tokens
+    full_k.index_copy_(2, global_active, fresh_k[:, :, text_tokens:])
+    full_v.index_copy_(2, global_active, fresh_v[:, :, text_tokens:])
+
+    stats["query_lengths"].append(q.shape[2])
+    stats["key_value_lengths"].append(full_k.shape[2])
+    attn = flux_math.optimized_attention(
+        q,
+        full_k,
+        full_v,
+        q.shape[1],
+        skip_reshape=True,
+        mask=attn_mask,
+        transformer_options=transformer_options,
+    )
+    for patch in transformer_patches.get("attn1_output_patch", ()):
+        attn = patch(attn, extra_options)
+
+    txt_attn, img_attn = attn[:, :text_tokens], attn[:, text_tokens:]
+    projected = block.img_attn.proj(img_attn)
+    stats["image_projection_tokens"].append(projected.shape[1])
+    img += apply_mod(projected, img_mod1.gate, None, modulation_dims_img)
+    img_mlp = block.img_mlp(
+        apply_mod(
+            block.img_norm2(img),
+            1 + img_mod2.scale,
+            img_mod2.shift,
+            modulation_dims_img,
+        )
+    )
+    stats["image_mlp_tokens"].append(img_mlp.shape[1])
+    img += apply_mod(img_mlp, img_mod2.gate, None, modulation_dims_img)
+    txt += apply_mod(
+        block.txt_attn.proj(txt_attn),
+        txt_mod1.gate,
+        None,
+        modulation_dims_txt,
+    )
+    txt += apply_mod(
+        block.txt_mlp(
+            apply_mod(
+                block.txt_norm2(txt),
+                1 + txt_mod2.scale,
+                txt_mod2.shift,
+                modulation_dims_txt,
+            )
+        ),
+        txt_mod2.gate,
+        None,
+        modulation_dims_txt,
+    )
+    if txt.dtype == torch.float16:
+        txt = torch.nan_to_num(txt, nan=0.0, posinf=65504, neginf=-65504)
+    return img, txt, Flux2LayerKV("double", block_index, full_k, full_v)
+
+
 def prepare_flux2_full_pass_inputs(
     model: comfy.ldm.flux.model.Flux,
     x: torch.Tensor,
@@ -379,6 +623,201 @@ def prepare_flux2_full_pass_inputs(
         original_height=original_height,
         original_width=original_width,
         transformer_options=transformer_options,
+    )
+
+
+def sparse_double_blocks_forward(
+    model: comfy.ldm.flux.model.Flux,
+    x: torch.Tensor,
+    timestep: torch.Tensor,
+    context: torch.Tensor,
+    active_indices,
+    run_state: SpotEditRunState,
+    y: torch.Tensor | None = None,
+    guidance: torch.Tensor | None = None,
+    ref_latents: list[torch.Tensor] | None = None,
+    control=None,
+    transformer_options: dict | None = None,
+    **kwargs,
+) -> Flux2SparseDoubleResult:
+    if not isinstance(model, comfy.ldm.flux.model.Flux):
+        raise TypeError(
+            "SpotEdit sparse double blocks require comfy.ldm.flux.model.Flux; "
+            f"observed {type(model).__name__}."
+        )
+    if control is not None:
+        raise ValueError("SpotEdit sparse double-block qualification does not support control residuals.")
+    if kwargs.get("attention_mask") is not None:
+        raise ValueError("SpotEdit sparse double-block qualification does not support attention masks.")
+    if not isinstance(run_state, SpotEditRunState) or run_state.cleared:
+        raise ValueError("SpotEdit sparse double blocks require a live run-local state.")
+    if transformer_options is None:
+        transformer_options = {}
+    reference_method = kwargs.get("ref_latents_method", model.params.default_ref_method)
+    prepared = prepare_flux2_full_pass_inputs(
+        model,
+        x,
+        context,
+        ref_latents,
+        transformer_options,
+        reference_method,
+    )
+    accepted = _validate_sparse_accepted_cache(
+        model,
+        prepared,
+        x,
+        context,
+        ref_latents,
+        run_state,
+        reference_method,
+    )
+    active = _normalize_active_indices(
+        active_indices,
+        prepared.generated_token_count,
+        x.device,
+    )
+    active_raw = prepared.image_tokens[:, : prepared.generated_token_count].index_select(
+        1,
+        active,
+    )
+    img = model.img_in(active_raw)
+    vec = model.time_in(timestep_embedding(timestep, 256).to(img.dtype))
+    if model.params.guidance_embed and guidance is not None:
+        vec = vec + model.guidance_in(timestep_embedding(guidance, 256).to(img.dtype))
+    if model.vector_in is not None:
+        if y is None:
+            y = torch.zeros(
+                (img.shape[0], model.params.vec_in_dim),
+                device=img.device,
+                dtype=img.dtype,
+            )
+        vec = vec + model.vector_in(y[:, : model.params.vec_in_dim])
+    txt = model.txt_norm(context) if model.txt_norm is not None else context
+    txt = model.txt_in(txt)
+
+    active_image_ids = prepared.image_ids[:, : prepared.generated_token_count].index_select(
+        1,
+        active,
+    )
+    text_ids = prepared.text_ids
+    for patch in transformer_options.get("patches", {}).get("post_input", ()):
+        output = patch(
+            {
+                "img": img,
+                "txt": txt,
+                "img_ids": active_image_ids,
+                "txt_ids": text_ids,
+                "transformer_options": transformer_options,
+            }
+        )
+        img = output["img"]
+        txt = output["txt"]
+        active_image_ids = output["img_ids"]
+        text_ids = output["txt_ids"]
+    expected_active_ids = accepted.metadata.image_ids[:, : prepared.generated_token_count].index_select(
+        1,
+        active,
+    )
+    if not torch.equal(active_image_ids, expected_active_ids) or not torch.equal(
+        text_ids,
+        accepted.metadata.text_ids,
+    ):
+        raise ValueError(
+            "SpotEdit sparse post-input patches changed positional IDs relative to the accepted cache."
+        )
+
+    full_ids = torch.cat((accepted.metadata.text_ids, accepted.metadata.image_ids), dim=1)
+    full_pe = model.pe_embedder(full_ids)
+    query_positions = torch.cat(
+        (
+            torch.arange(context.shape[1], device=x.device),
+            active + context.shape[1],
+        )
+    )
+    query_pe = full_pe.index_select(2, query_positions)
+    if model.params.global_modulation:
+        vec = (
+            model.double_stream_modulation_img(vec),
+            model.double_stream_modulation_txt(vec),
+        )
+
+    accepted_by_identity = {
+        (layer.block_type, layer.block_index): layer for layer in accepted.layers
+    }
+    replacement_blocks = transformer_options.get("patches_replace", {}).get("dit", {})
+    candidate_double = []
+    stats = {
+        "image_qkv_tokens": [],
+        "image_projection_tokens": [],
+        "image_mlp_tokens": [],
+        "query_lengths": [],
+        "key_value_lengths": [],
+    }
+    transformer_options = transformer_options.copy()
+    transformer_options["total_blocks"] = len(model.double_blocks)
+    transformer_options["block_type"] = "double"
+    for index, block in enumerate(model.double_blocks):
+        transformer_options["block_index"] = index
+        accepted_layer = accepted_by_identity.get(("double", index))
+        if accepted_layer is None:
+            raise ValueError(f"SpotEdit accepted cache is missing double block {index}.")
+
+        def original(args, block=block, index=index, accepted_layer=accepted_layer):
+            sparse_img, sparse_txt, cache_layer = _sparse_double_block(
+                block,
+                img=args["img"],
+                txt=args["txt"],
+                vec=args["vec"],
+                query_pe=args["pe"],
+                attn_mask=args.get("attn_mask"),
+                transformer_options=args["transformer_options"],
+                accepted_layer=accepted_layer,
+                text_tokens=context.shape[1],
+                active_indices=active,
+                block_index=index,
+                stats=stats,
+            )
+            candidate_double.append(cache_layer)
+            return {"img": sparse_img, "txt": sparse_txt}
+
+        args = {
+            "img": img,
+            "txt": txt,
+            "vec": vec,
+            "pe": query_pe,
+            "attn_mask": None,
+            "transformer_options": transformer_options,
+        }
+        replacement = replacement_blocks.get(("double_block", index))
+        output = replacement(args, {"original_block": original}) if replacement else original(args)
+        img, txt = output["img"], output["txt"]
+
+    if len(candidate_double) != len(model.double_blocks):
+        raise RuntimeError(
+            "SpotEdit sparse double cache is incomplete; "
+            f"expected {len(model.double_blocks)}, observed {len(candidate_double)}."
+        )
+    candidate_layers = tuple(candidate_double) + tuple(
+        layer for layer in accepted.layers if layer.block_type == "single"
+    )
+    candidate_cache = Flux2KVCache(accepted.metadata, candidate_layers)
+    reference_tokens = sum(prepared.reference_token_counts)
+    return Flux2SparseDoubleResult(
+        text_hidden=txt,
+        active_image_hidden=img,
+        active_indices=active,
+        candidate_cache=candidate_cache,
+        stats=Flux2SparseDoubleStats(
+            generated_tokens=prepared.generated_token_count,
+            active_generated_tokens=active.numel(),
+            reference_tokens=reference_tokens,
+            img_in_tokens=active_raw.shape[1],
+            image_qkv_tokens=tuple(stats["image_qkv_tokens"]),
+            image_projection_tokens=tuple(stats["image_projection_tokens"]),
+            image_mlp_tokens=tuple(stats["image_mlp_tokens"]),
+            query_lengths=tuple(stats["query_lengths"]),
+            key_value_lengths=tuple(stats["key_value_lengths"]),
+        ),
     )
 
 
