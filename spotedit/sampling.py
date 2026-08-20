@@ -14,6 +14,7 @@ import comfy.samplers
 
 from .policy import SpotEditSetup
 from .state import SpotEditRunState
+from .flux2_native import full_pass_flux2_forward
 from .vae_lpips import validate_native_flux2_vae
 
 
@@ -237,4 +238,4 @@ def spotedit_diffusion_model_wrapper(executor, *args, **kwargs):
     if not isinstance(state, SpotEditRunState):
         _fail("diffusion call must be owned by a fresh SpotEdit run state", type(state).__name__)
     state.record_model_call()
-    return executor(*args, **kwargs)
+    return full_pass_flux2_forward(executor.class_obj, *args, **kwargs)
