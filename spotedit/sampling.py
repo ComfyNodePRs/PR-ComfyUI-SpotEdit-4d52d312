@@ -183,7 +183,10 @@ def spotedit_outer_sample_wrapper(executor, *args, **kwargs):
         _fail("run-local state must not pre-exist at sampling start", transformer_options[RUN_STATE_KEY].run_id)
     state = SpotEditRunState(
         source_shape=tuple(setup.source_samples.shape),
-        run_metadata={"model_id": id(guider.model_patcher.model)},
+        run_metadata={
+            "model_id": id(guider.model_patcher.model),
+            "source_id": id(setup.source_samples),
+        },
     )
     transformer_options[RUN_STATE_KEY] = state
     try:
@@ -238,4 +241,5 @@ def spotedit_diffusion_model_wrapper(executor, *args, **kwargs):
     if not isinstance(state, SpotEditRunState):
         _fail("diffusion call must be owned by a fresh SpotEdit run state", type(state).__name__)
     state.record_model_call()
-    return full_pass_flux2_forward(executor.class_obj, *args, **kwargs)
+    state.begin_model_evaluation()
+    return full_pass_flux2_forward(executor.class_obj, *args, run_state=state, **kwargs)

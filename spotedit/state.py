@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 import torch
 
 if TYPE_CHECKING:
+    from .flux2_native import Flux2KVCache
     from .vae_lpips import Flux2VAEFeatures
 
 
@@ -18,8 +19,8 @@ class SpotEditRunState:
     accepted_callback_count: int = 0
     accepted_step_index: int | None = None
     previous_accepted_x0: torch.Tensor | None = None
-    candidate_cache: Any = None
-    accepted_cache: Any = None
+    candidate_cache: Flux2KVCache | None = None
+    accepted_cache: Flux2KVCache | None = None
     source_feature_cache_key: tuple[Any, ...] | None = None
     source_feature_cache: Flux2VAEFeatures | None = None
     run_metadata: dict[str, Any] = field(default_factory=dict)
@@ -32,6 +33,17 @@ class SpotEditRunState:
         self.accepted_callback_count += 1
         self.accepted_step_index = int(step)
         self.previous_accepted_x0 = x0.detach().clone()
+        if self.candidate_cache is not None:
+            self.accepted_cache = self.candidate_cache
+            self.candidate_cache = None
+
+    def begin_model_evaluation(self) -> None:
+        self.candidate_cache = None
+
+    def set_candidate_cache(self, cache: Flux2KVCache) -> None:
+        if self.cleared:
+            raise RuntimeError("SpotEdit cannot retain a K/V cache on a cleared run state.")
+        self.candidate_cache = cache
 
     def clear_source_feature_cache(self) -> None:
         self.source_feature_cache_key = None
