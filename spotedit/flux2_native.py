@@ -88,6 +88,27 @@ class Flux2SparseDoubleResult:
     active_indices: torch.Tensor
     candidate_cache: Flux2KVCache
     stats: Flux2SparseDoubleStats
+    vector: torch.Tensor
+    query_pe: torch.Tensor
+
+
+@dataclass(frozen=True)
+class Flux2SparseSingleStats:
+    linear1_tokens: tuple[int, ...]
+    mlp_tokens: tuple[int, ...]
+    linear2_tokens: tuple[int, ...]
+    query_lengths: tuple[int, ...]
+    key_value_lengths: tuple[int, ...]
+    final_layer_tokens: int
+
+
+@dataclass(frozen=True)
+class Flux2SparseTransformerResult:
+    active_indices: torch.Tensor
+    active_velocity_tokens: torch.Tensor
+    candidate_cache: Flux2KVCache
+    double_stats: Flux2SparseDoubleStats
+    single_stats: Flux2SparseSingleStats
 
 
 @dataclass(frozen=True)
@@ -662,6 +683,7 @@ def sparse_double_blocks_forward(
         transformer_options,
         reference_method,
     )
+    transformer_options = prepared.transformer_options
     accepted = _validate_sparse_accepted_cache(
         model,
         prepared,
@@ -692,6 +714,7 @@ def sparse_double_blocks_forward(
                 dtype=img.dtype,
             )
         vec = vec + model.vector_in(y[:, : model.params.vec_in_dim])
+    vector = vec
     txt = model.txt_norm(context) if model.txt_norm is not None else context
     txt = model.txt_in(txt)
 
@@ -818,6 +841,222 @@ def sparse_double_blocks_forward(
             query_lengths=tuple(stats["query_lengths"]),
             key_value_lengths=tuple(stats["key_value_lengths"]),
         ),
+        vector=vector,
+        query_pe=query_pe,
+    )
+
+
+def _sparse_single_block(
+    block,
+    hidden: torch.Tensor,
+    vec,
+    query_pe: torch.Tensor,
+    attn_mask,
+    transformer_options,
+    accepted_layer: Flux2LayerKV,
+    text_tokens: int,
+    active_indices: torch.Tensor,
+    block_index: int,
+    stats: dict[str, list[int]],
+    modulation_dims=None,
+):
+    if block.modulation:
+        mod, _ = block.modulation(vec)
+    else:
+        mod = vec
+    transformer_patches = transformer_options.get("patches", {})
+    extra_options = transformer_options.copy()
+    qkv, mlp = torch.split(
+        block.linear1(
+            apply_mod(
+                block.pre_norm(hidden),
+                1 + mod.scale,
+                mod.shift,
+                modulation_dims,
+            )
+        ),
+        [3 * block.hidden_size, block.mlp_hidden_dim_first],
+        dim=-1,
+    )
+    stats["linear1_tokens"].append(hidden.shape[1])
+    q, fresh_k, fresh_v = qkv.view(
+        qkv.shape[0], qkv.shape[1], 3, block.num_heads, -1
+    ).permute(2, 0, 3, 1, 4)
+    q, fresh_k = block.norm(q, fresh_k, fresh_v)
+    for patch in transformer_patches.get("attn1_patch", ()):
+        output = patch(
+            q,
+            fresh_k,
+            fresh_v,
+            pe=query_pe,
+            attn_mask=attn_mask,
+            extra_options=extra_options,
+        )
+        q = output.get("q", q)
+        fresh_k = output.get("k", fresh_k)
+        fresh_v = output.get("v", fresh_v)
+        query_pe = output.get("pe", query_pe)
+        attn_mask = output.get("attn_mask", attn_mask)
+
+    q = flux_math.apply_rope1(q, query_pe)
+    fresh_k = flux_math.apply_rope1(fresh_k, query_pe)
+    full_k = accepted_layer.key.detach().clone()
+    full_v = accepted_layer.value.detach().clone()
+    full_k[:, :, :text_tokens] = fresh_k[:, :, :text_tokens]
+    full_v[:, :, :text_tokens] = fresh_v[:, :, :text_tokens]
+    global_active = active_indices + text_tokens
+    full_k.index_copy_(2, global_active, fresh_k[:, :, text_tokens:])
+    full_v.index_copy_(2, global_active, fresh_v[:, :, text_tokens:])
+
+    stats["query_lengths"].append(q.shape[2])
+    stats["key_value_lengths"].append(full_k.shape[2])
+    attn = flux_math.optimized_attention(
+        q,
+        full_k,
+        full_v,
+        q.shape[1],
+        skip_reshape=True,
+        mask=attn_mask,
+        transformer_options=transformer_options,
+    )
+    for patch in transformer_patches.get("attn1_output_patch", ()):
+        attn = patch(attn, extra_options)
+    if block.yak_mlp:
+        half = block.mlp_hidden_dim_first // 2
+        mlp = block.mlp_act(mlp[..., half:]) * mlp[..., :half]
+    else:
+        mlp = block.mlp_act(mlp)
+    stats["mlp_tokens"].append(mlp.shape[1])
+    output = block.linear2(torch.cat((attn, mlp), dim=2))
+    stats["linear2_tokens"].append(output.shape[1])
+    hidden += apply_mod(output, mod.gate, None, modulation_dims)
+    if hidden.dtype == torch.float16:
+        hidden = torch.nan_to_num(hidden, nan=0.0, posinf=65504, neginf=-65504)
+    return hidden, Flux2LayerKV("single", block_index, full_k, full_v)
+
+
+def sparse_transformer_forward(
+    model: comfy.ldm.flux.model.Flux,
+    x: torch.Tensor,
+    timestep: torch.Tensor,
+    context: torch.Tensor,
+    active_indices,
+    run_state: SpotEditRunState,
+    y: torch.Tensor | None = None,
+    guidance: torch.Tensor | None = None,
+    ref_latents: list[torch.Tensor] | None = None,
+    control=None,
+    transformer_options: dict | None = None,
+    **kwargs,
+) -> Flux2SparseTransformerResult:
+    """Run a complete sparse transformer without publishing or scattering its result."""
+    if transformer_options is None:
+        transformer_options = {}
+    double_result = sparse_double_blocks_forward(
+        model,
+        x,
+        timestep,
+        context,
+        active_indices,
+        run_state,
+        y=y,
+        guidance=guidance,
+        ref_latents=ref_latents,
+        control=control,
+        transformer_options=transformer_options,
+        **kwargs,
+    )
+    accepted = run_state.accepted_cache
+    accepted_by_identity = {
+        (layer.block_type, layer.block_index): layer for layer in accepted.layers
+    }
+    hidden = torch.cat(
+        (double_result.text_hidden, double_result.active_image_hidden), dim=1
+    )
+    vec = double_result.vector
+    if model.params.global_modulation:
+        vec, _ = model.single_stream_modulation(vec)
+
+    replacement_blocks = transformer_options.get("patches_replace", {}).get("dit", {})
+    candidate_single = []
+    stats = {
+        "linear1_tokens": [],
+        "mlp_tokens": [],
+        "linear2_tokens": [],
+        "query_lengths": [],
+        "key_value_lengths": [],
+    }
+    execution_options = transformer_options.copy()
+    execution_options["total_blocks"] = len(model.single_blocks)
+    execution_options["block_type"] = "single"
+    execution_options["img_slice"] = [context.shape[1], hidden.shape[1]]
+    for index, block in enumerate(model.single_blocks):
+        execution_options["block_index"] = index
+        accepted_layer = accepted_by_identity.get(("single", index))
+        if accepted_layer is None:
+            raise ValueError(f"SpotEdit accepted cache is missing single block {index}.")
+
+        def original(args, block=block, index=index, accepted_layer=accepted_layer):
+            sparse_hidden, cache_layer = _sparse_single_block(
+                block,
+                hidden=args["img"],
+                vec=args["vec"],
+                query_pe=args["pe"],
+                attn_mask=args.get("attn_mask"),
+                transformer_options=args["transformer_options"],
+                accepted_layer=accepted_layer,
+                text_tokens=context.shape[1],
+                active_indices=double_result.active_indices,
+                block_index=index,
+                stats=stats,
+            )
+            candidate_single.append(cache_layer)
+            return {"img": sparse_hidden}
+
+        args = {
+            "img": hidden,
+            "vec": vec,
+            "pe": double_result.query_pe,
+            "attn_mask": None,
+            "transformer_options": execution_options,
+        }
+        replacement = replacement_blocks.get(("single_block", index))
+        output = replacement(args, {"original_block": original}) if replacement else original(args)
+        hidden = output["img"]
+
+    if len(candidate_single) != len(model.single_blocks):
+        raise RuntimeError(
+            "SpotEdit sparse single cache is incomplete; "
+            f"expected {len(model.single_blocks)}, observed {len(candidate_single)}. "
+            "A dit replacement must compose the supplied original_block."
+        )
+    double_layers = tuple(
+        layer for layer in double_result.candidate_cache.layers if layer.block_type == "double"
+    )
+    candidate_layers = double_layers + tuple(candidate_single)
+    expected_layers = len(model.double_blocks) + len(model.single_blocks)
+    if len(candidate_layers) != expected_layers:
+        raise RuntimeError(
+            "SpotEdit complete sparse cache is incomplete; "
+            f"expected {expected_layers}, observed {len(candidate_layers)}."
+        )
+    candidate_cache = Flux2KVCache(accepted.metadata, candidate_layers)
+    active_hidden = hidden[:, context.shape[1] :]
+    active_velocity = model.final_layer(active_hidden, double_result.vector)
+    single_stats = Flux2SparseSingleStats(
+        linear1_tokens=tuple(stats["linear1_tokens"]),
+        mlp_tokens=tuple(stats["mlp_tokens"]),
+        linear2_tokens=tuple(stats["linear2_tokens"]),
+        query_lengths=tuple(stats["query_lengths"]),
+        key_value_lengths=tuple(stats["key_value_lengths"]),
+        final_layer_tokens=active_hidden.shape[1],
+    )
+    return Flux2SparseTransformerResult(
+        active_indices=double_result.active_indices,
+        active_velocity_tokens=active_velocity,
+        candidate_cache=candidate_cache,
+        double_stats=double_result.stats,
+        single_stats=single_stats,
     )
 
 
