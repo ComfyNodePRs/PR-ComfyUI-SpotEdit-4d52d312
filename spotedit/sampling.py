@@ -8,14 +8,13 @@ import torch
 
 import comfy.k_diffusion.sampling
 import comfy.ldm.flux.model
-import comfy.ldm.models.autoencoder
 import comfy.model_base
 import comfy.model_sampling
 import comfy.samplers
-import comfy.sd
 
 from .policy import SpotEditSetup
 from .state import SpotEditRunState
+from .vae_lpips import validate_native_flux2_vae
 
 
 SPOTEDIT_WRAPPER_KEY = "native_flux2_spotedit_slice1"
@@ -103,30 +102,10 @@ def _validate_flux2_model(model_patcher) -> None:
 
 
 def _validate_vae(vae) -> None:
-    if not isinstance(vae, comfy.sd.VAE):
-        _fail("VAE must be a native comfy.sd.VAE", type(vae).__name__)
-    if getattr(vae, "latent_channels", None) != 128:
-        _fail("VAE latent channels must be 128", getattr(vae, "latent_channels", None))
-    first_stage = getattr(vae, "first_stage_model", None)
-    if not isinstance(first_stage, comfy.ldm.models.autoencoder.AutoencoderKL):
-        _fail("VAE first stage must be native AutoencoderKL", type(first_stage).__name__)
-    bn = getattr(first_stage, "bn", None)
-    decoder = getattr(first_stage, "decoder", None)
-    missing = []
-    if not isinstance(bn, torch.nn.BatchNorm2d) or tuple(bn.running_mean.shape) != (128,):
-        missing.append("bn[128]")
-    if list(getattr(first_stage, "ps", ())) != [2, 2]:
-        missing.append("2x2 latent packing")
-    if not hasattr(first_stage, "post_quant_conv"):
-        missing.append("post_quant_conv")
-    if decoder is None or not hasattr(decoder, "conv_in"):
-        missing.append("decoder.conv_in")
-    if decoder is None or not hasattr(decoder, "mid"):
-        missing.append("decoder.mid")
-    if decoder is None or len(getattr(decoder, "up", ())) < 4:
-        missing.append("decoder.up[0:4]")
-    if missing:
-        _fail("VAE must expose the qualified native FLUX.2 structure", missing)
+    try:
+        validate_native_flux2_vae(vae)
+    except ValueError as exc:
+        _fail("VAE must expose the qualified native FLUX.2 structure", str(exc))
 
 
 def validate_setup_contract(model_patcher, setup: SpotEditSetup) -> None:

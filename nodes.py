@@ -33,7 +33,8 @@ class ApplyNativeFlux2SpotEdit:
     CATEGORY = "SpotEdit/native"
     DESCRIPTION = (
         "Installs the qualified native FLUX.2 SpotEdit sampling lifecycle. "
-        "Production slice 1 does not alter transformer execution or model output."
+        "Token-LPIPS support is available to later slices, but transformer execution "
+        "and model output remain unchanged."
     )
 
     def apply(self, model, vae, source, threshold, initial_steps, reset_steps, dilation_radius):

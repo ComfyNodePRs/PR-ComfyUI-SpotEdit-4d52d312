@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from uuid import UUID, uuid4
 
 import torch
+
+if TYPE_CHECKING:
+    from .vae_lpips import Flux2VAEFeatures
 
 
 @dataclass
@@ -17,6 +20,8 @@ class SpotEditRunState:
     previous_accepted_x0: torch.Tensor | None = None
     candidate_cache: Any = None
     accepted_cache: Any = None
+    source_feature_cache_key: tuple[Any, ...] | None = None
+    source_feature_cache: Flux2VAEFeatures | None = None
     run_metadata: dict[str, Any] = field(default_factory=dict)
     cleared: bool = False
 
@@ -28,9 +33,14 @@ class SpotEditRunState:
         self.accepted_step_index = int(step)
         self.previous_accepted_x0 = x0.detach().clone()
 
+    def clear_source_feature_cache(self) -> None:
+        self.source_feature_cache_key = None
+        self.source_feature_cache = None
+
     def clear(self) -> None:
         self.previous_accepted_x0 = None
         self.candidate_cache = None
         self.accepted_cache = None
+        self.clear_source_feature_cache()
         self.run_metadata.clear()
         self.cleared = True
