@@ -5,6 +5,7 @@ import comfy.patcher_extension
 from .spotedit.policy import SpotEditConfig, SpotEditSetup, parse_reset_steps
 from .spotedit.sampling import (
     SPOTEDIT_WRAPPER_KEY,
+    spotedit_apply_model_wrapper,
     spotedit_diffusion_model_wrapper,
     spotedit_outer_sample_wrapper,
     spotedit_sampler_sample_wrapper,
@@ -33,8 +34,8 @@ class ApplyNativeFlux2SpotEdit:
     CATEGORY = "SpotEdit/native"
     DESCRIPTION = (
         "Installs the qualified native FLUX.2 SpotEdit sampling lifecycle. "
-        "Token-LPIPS support is available to later slices, but transformer execution "
-        "and model output remain unchanged."
+        "Supports dynamic token-LPIPS selection and sparse velocity-mode execution "
+        "on the qualified native Euler/CFG1/batch1 path."
     )
 
     def apply(self, model, vae, source, threshold, initial_steps, reset_steps, dilation_radius):
@@ -50,6 +51,11 @@ class ApplyNativeFlux2SpotEdit:
         patched = model.clone()
         transformer_options = patched.model_options.setdefault("transformer_options", {})
         transformer_options["spotedit_setup"] = setup
+        patched.add_wrapper_with_key(
+            comfy.patcher_extension.WrappersMP.APPLY_MODEL,
+            SPOTEDIT_WRAPPER_KEY,
+            spotedit_apply_model_wrapper,
+        )
         patched.add_wrapper_with_key(
             comfy.patcher_extension.WrappersMP.OUTER_SAMPLE,
             SPOTEDIT_WRAPPER_KEY,

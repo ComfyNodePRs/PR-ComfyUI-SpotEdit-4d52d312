@@ -11,6 +11,16 @@ if TYPE_CHECKING:
     from .vae_lpips import Flux2VAEFeatures
 
 
+@dataclass(frozen=True)
+class SpotEditEvaluationRecord:
+    step_index: int
+    mode: str
+    generated_tokens: int
+    active_tokens: int
+    reused_tokens: int
+    candidate_cache_id: int
+
+
 @dataclass
 class SpotEditRunState:
     source_shape: tuple[int, ...]
@@ -23,6 +33,10 @@ class SpotEditRunState:
     accepted_cache: Flux2KVCache | None = None
     source_feature_cache_key: tuple[Any, ...] | None = None
     source_feature_cache: Flux2VAEFeatures | None = None
+    current_model_input: torch.Tensor | None = None
+    current_sigma: torch.Tensor | None = None
+    evaluation_history: list[SpotEditEvaluationRecord] = field(default_factory=list)
+    accepted_cache_generation: int = 0
     run_metadata: dict[str, Any] = field(default_factory=dict)
     cleared: bool = False
 
@@ -36,6 +50,7 @@ class SpotEditRunState:
         if self.candidate_cache is not None:
             self.accepted_cache = self.candidate_cache
             self.candidate_cache = None
+            self.accepted_cache_generation += 1
 
     def begin_model_evaluation(self) -> None:
         self.candidate_cache = None
@@ -45,6 +60,26 @@ class SpotEditRunState:
             raise RuntimeError("SpotEdit cannot retain a K/V cache on a cleared run state.")
         self.candidate_cache = cache
 
+    def record_evaluation(
+        self,
+        step_index: int,
+        mode: str,
+        generated_tokens: int,
+        active_tokens: int,
+    ) -> None:
+        if self.candidate_cache is None:
+            raise RuntimeError("SpotEdit cannot record an evaluation without a complete candidate cache.")
+        self.evaluation_history.append(
+            SpotEditEvaluationRecord(
+                step_index=step_index,
+                mode=mode,
+                generated_tokens=generated_tokens,
+                active_tokens=active_tokens,
+                reused_tokens=generated_tokens - active_tokens,
+                candidate_cache_id=id(self.candidate_cache),
+            )
+        )
+
     def clear_source_feature_cache(self) -> None:
         self.source_feature_cache_key = None
         self.source_feature_cache = None
@@ -53,6 +88,9 @@ class SpotEditRunState:
         self.previous_accepted_x0 = None
         self.candidate_cache = None
         self.accepted_cache = None
+        self.current_model_input = None
+        self.current_sigma = None
+        self.evaluation_history.clear()
         self.clear_source_feature_cache()
         self.run_metadata.clear()
         self.cleared = True

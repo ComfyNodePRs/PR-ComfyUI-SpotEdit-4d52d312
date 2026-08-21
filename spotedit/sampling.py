@@ -12,10 +12,15 @@ import comfy.model_base
 import comfy.model_sampling
 import comfy.samplers
 
-from .policy import SpotEditSetup
+from .policy import SpotEditSetup, select_reuse_mask
 from .state import SpotEditRunState
-from .flux2_native import full_pass_flux2_forward
-from .vae_lpips import validate_native_flux2_vae
+from .flux2_native import (
+    Flux2CacheMismatch,
+    full_pass_flux2_forward,
+    reconstruct_sparse_flux2_output,
+    sparse_transformer_forward,
+)
+from .vae_lpips import native_flux2_token_lpips, validate_native_flux2_vae
 
 
 SPOTEDIT_WRAPPER_KEY = "native_flux2_spotedit_slice1"
@@ -231,6 +236,52 @@ def spotedit_sampler_sample_wrapper(executor, *args, **kwargs):
     return executor(*call_args, **kwargs)
 
 
+def spotedit_apply_model_wrapper(executor, *args, **kwargs):
+    transformer_options = args[5] if len(args) > 5 else kwargs.get("transformer_options")
+    if not isinstance(transformer_options, dict):
+        _fail("apply-model call must provide transformer_options", type(transformer_options).__name__)
+    state = transformer_options.get(RUN_STATE_KEY)
+    if not isinstance(state, SpotEditRunState):
+        _fail("apply-model call must be owned by a fresh SpotEdit run state", type(state).__name__)
+    model_input = args[0] if args else kwargs.get("x")
+    sigma = args[1] if len(args) > 1 else kwargs.get("t")
+    if not isinstance(model_input, torch.Tensor) or not isinstance(sigma, torch.Tensor):
+        _fail("apply-model must expose sampler input and sigma tensors", (type(model_input).__name__, type(sigma).__name__))
+    state.current_model_input = model_input
+    state.current_sigma = sigma
+    try:
+        return executor(*args, **kwargs)
+    finally:
+        state.current_model_input = None
+        state.current_sigma = None
+
+
+def _compute_reuse_mask(setup: SpotEditSetup, state: SpotEditRunState, height: int, width: int):
+    score = native_flux2_token_lpips(
+        setup.vae,
+        setup.source_samples,
+        state.previous_accepted_x0,
+        state,
+    )
+    return select_reuse_mask(
+        score,
+        height,
+        width,
+        setup.config.threshold,
+        setup.config.dilation_radius,
+    )
+
+
+def _diffusion_arguments(args, kwargs):
+    names = ("x", "timestep", "context", "y", "guidance", "ref_latents", "control", "transformer_options")
+    values = {name: args[index] for index, name in enumerate(names) if index < len(args)}
+    values.update({name: kwargs[name] for name in names if name in kwargs})
+    missing = [name for name in names[:3] if name not in values]
+    if missing:
+        _fail("diffusion call is missing required arguments", missing)
+    return values
+
+
 def spotedit_diffusion_model_wrapper(executor, *args, **kwargs):
     transformer_options = kwargs.get("transformer_options")
     if transformer_options is None and args and isinstance(args[-1], dict):
@@ -242,4 +293,73 @@ def spotedit_diffusion_model_wrapper(executor, *args, **kwargs):
         _fail("diffusion call must be owned by a fresh SpotEdit run state", type(state).__name__)
     state.record_model_call()
     state.begin_model_evaluation()
-    return full_pass_flux2_forward(executor.class_obj, *args, run_state=state, **kwargs)
+    setup = transformer_options.get(SETUP_KEY)
+    if not isinstance(setup, SpotEditSetup):
+        _fail("immutable SpotEdit setup must reach the diffusion call", type(setup).__name__)
+    x = args[0] if args else kwargs.get("x")
+    if not isinstance(x, torch.Tensor) or x.ndim != 4:
+        _fail("diffusion input must be a [B,C,H,W] tensor", getattr(x, "shape", None))
+    height, width = int(x.shape[-2]), int(x.shape[-1])
+    generated_tokens = height * width
+    step_index = 0 if state.accepted_step_index is None else state.accepted_step_index + 1
+
+    def full():
+        output = full_pass_flux2_forward(executor.class_obj, *args, run_state=state, **kwargs)
+        if state.candidate_cache is not None:
+            state.record_evaluation(step_index, "FULL", generated_tokens, generated_tokens)
+        return output
+
+    if setup.config.requires_full_compute(
+        step_index,
+        state.previous_accepted_x0 is not None,
+    ) or state.accepted_cache is None:
+        return full()
+
+    call = _diffusion_arguments(args, kwargs)
+    reuse_mask = _compute_reuse_mask(setup, state, height, width)
+    if reuse_mask.shape != (generated_tokens,) or reuse_mask.dtype != torch.bool:
+        raise ValueError(
+            "SpotEdit selector returned an invalid reuse mask; "
+            f"observed shape={tuple(reuse_mask.shape)}, dtype={reuse_mask.dtype}."
+        )
+    active_indices = torch.nonzero(~reuse_mask, as_tuple=False).flatten()
+    if active_indices.numel() == 0 or active_indices.numel() == generated_tokens:
+        return full()
+    try:
+        sparse = sparse_transformer_forward(
+            executor.class_obj,
+            x,
+            call["timestep"],
+            call["context"],
+            active_indices,
+            state,
+            y=call.get("y"),
+            guidance=call.get("guidance"),
+            ref_latents=call.get("ref_latents"),
+            control=call.get("control"),
+            transformer_options=transformer_options,
+            **{
+                key: value for key, value in kwargs.items()
+                if key not in ("x", "timestep", "context", "y", "guidance", "ref_latents", "control", "transformer_options")
+            },
+        )
+    except Flux2CacheMismatch:
+        return full()
+    if state.current_model_input is None or state.current_sigma is None:
+        raise RuntimeError(
+            "SpotEdit sparse velocity reconstruction requires the live APPLY_MODEL input and sigma."
+        )
+    output = reconstruct_sparse_flux2_output(
+        sparse,
+        state.current_model_input,
+        setup.source_samples,
+        state.current_sigma,
+    )
+    state.set_candidate_cache(sparse.candidate_cache)
+    state.record_evaluation(
+        step_index,
+        "SPARSE",
+        generated_tokens,
+        active_indices.numel(),
+    )
+    return output

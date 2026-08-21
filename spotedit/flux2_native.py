@@ -111,6 +111,10 @@ class Flux2SparseTransformerResult:
     single_stats: Flux2SparseSingleStats
 
 
+class Flux2CacheMismatch(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class Flux2FullPassInputs:
     image_tokens: torch.Tensor
@@ -395,7 +399,7 @@ def _validate_sparse_accepted_cache(
 ) -> Flux2KVCache:
     accepted = run_state.accepted_cache
     if not isinstance(accepted, Flux2KVCache):
-        raise ValueError("SpotEdit sparse double blocks require an accepted full K/V cache.")
+        raise Flux2CacheMismatch("SpotEdit sparse double blocks require an accepted full K/V cache.")
     metadata = accepted.metadata
     observed_profile = (
         model.hidden_size,
@@ -438,7 +442,7 @@ def _validate_sparse_accepted_cache(
     if len(accepted.layers) != expected_layers:
         failures.append("layer count")
     if failures:
-        raise ValueError(
+        raise Flux2CacheMismatch(
             "SpotEdit accepted K/V cache is incompatible with the sparse call: "
             + ", ".join(failures)
             + "."
@@ -1058,6 +1062,69 @@ def sparse_transformer_forward(
         double_stats=double_result.stats,
         single_stats=single_stats,
     )
+
+
+def reconstruct_sparse_flux2_output(
+    sparse: Flux2SparseTransformerResult,
+    model_input: torch.Tensor,
+    source: torch.Tensor,
+    sigma: torch.Tensor,
+) -> torch.Tensor:
+    """Form the complete native velocity output from active and reused tokens."""
+    if model_input.ndim != 4 or source.shape != model_input.shape:
+        raise ValueError(
+            "SpotEdit velocity reconstruction requires aligned [B,128,H,W] model input and source; "
+            f"input={tuple(model_input.shape)}, source={tuple(source.shape)}."
+        )
+    if model_input.shape[0] != 1:
+        raise ValueError(
+            "SpotEdit velocity reconstruction requires batch one; "
+            f"observed {tuple(model_input.shape)}."
+        )
+    if not isinstance(sigma, torch.Tensor) or sigma.numel() != model_input.shape[0]:
+        raise ValueError(
+            "SpotEdit velocity reconstruction requires one sigma per batch item; "
+            f"observed {getattr(sigma, 'shape', None)}."
+        )
+    output_dtype = sparse.active_velocity_tokens.dtype
+    output_device = sparse.active_velocity_tokens.device
+    sigma = sigma.to(device=output_device, dtype=output_dtype).view(-1, 1, 1)
+    if not bool(torch.isfinite(sigma).all()) or bool((sigma == 0).any()):
+        raise ValueError(
+            "SpotEdit sparse velocity reconstruction requires finite nonzero sigma; "
+            f"observed {sigma.flatten().tolist()}."
+        )
+    height, width = model_input.shape[-2:]
+    generated_tokens = height * width
+    if sparse.active_indices.ndim != 1 or sparse.active_velocity_tokens.shape != (
+        model_input.shape[0], sparse.active_indices.numel(), model_input.shape[1]
+    ):
+        raise ValueError(
+            "SpotEdit sparse active velocity shape does not match active indices; "
+            f"indices={tuple(sparse.active_indices.shape)}, velocity={tuple(sparse.active_velocity_tokens.shape)}."
+        )
+    if sparse.active_indices.numel() > generated_tokens:
+        raise ValueError("SpotEdit sparse active-token count exceeds the generated grid.")
+    current_tokens = model_input.to(device=output_device, dtype=output_dtype).permute(
+        0, 2, 3, 1
+    ).reshape(model_input.shape[0], generated_tokens, model_input.shape[1])
+    source_tokens = source.to(device=output_device, dtype=output_dtype).permute(
+        0, 2, 3, 1
+    ).reshape(model_input.shape[0], generated_tokens, model_input.shape[1])
+    full_velocity = (current_tokens - source_tokens) / sigma
+    active = sparse.active_indices.to(device=output_device, dtype=torch.long)
+    full_velocity.index_copy_(1, active, sparse.active_velocity_tokens)
+    output = full_velocity.reshape(
+        model_input.shape[0], height, width, model_input.shape[1]
+    ).permute(0, 3, 1, 2).contiguous()
+    if output.shape != model_input.shape or output.device != output_device or output.dtype != output_dtype:
+        raise RuntimeError(
+            "SpotEdit sparse output validation failed; "
+            f"output={tuple(output.shape)}/{output.device}/{output.dtype}."
+        )
+    if not bool(torch.isfinite(output).all()):
+        raise ValueError("SpotEdit sparse output contains NaN or Inf values.")
+    return output
 
 
 def full_pass_flux2_forward(
