@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 import torch
 
 if TYPE_CHECKING:
-    from .flux2_native import Flux2KVCache
+    from .flux2_native import Flux2KVCache, Flux2SparseKVDelta
     from .vae_lpips import Flux2VAEFeatures
 
 
@@ -29,7 +29,7 @@ class SpotEditRunState:
     accepted_callback_count: int = 0
     accepted_step_index: int | None = None
     previous_accepted_x0: torch.Tensor | None = None
-    candidate_cache: Flux2KVCache | None = None
+    candidate_cache: Flux2KVCache | Flux2SparseKVDelta | None = None
     accepted_cache: Flux2KVCache | None = None
     source_feature_cache_key: tuple[Any, ...] | None = None
     source_feature_cache: Flux2VAEFeatures | None = None
@@ -44,18 +44,42 @@ class SpotEditRunState:
         self.model_call_count += 1
 
     def record_accepted_step(self, step: int, x0: torch.Tensor) -> None:
+        owned_x0 = x0.detach().clone()
+        candidate = self.candidate_cache
+        if candidate is not None:
+            from .flux2_native import (
+                Flux2SparseCommitFatal,
+                Flux2SparseKVDelta,
+                commit_sparse_kv_delta,
+            )
+
+            if isinstance(candidate, Flux2SparseKVDelta):
+                if self.accepted_cache is None:
+                    raise RuntimeError(
+                        "SpotEdit cannot promote a sparse K/V delta without an accepted cache."
+                    )
+                try:
+                    commit_sparse_kv_delta(
+                        self.accepted_cache,
+                        candidate,
+                        self.accepted_cache_generation,
+                    )
+                except Flux2SparseCommitFatal:
+                    self.clear()
+                    raise
         self.accepted_callback_count += 1
         self.accepted_step_index = int(step)
-        self.previous_accepted_x0 = x0.detach().clone()
-        if self.candidate_cache is not None:
-            self.accepted_cache = self.candidate_cache
+        self.previous_accepted_x0 = owned_x0
+        if candidate is not None:
+            if not isinstance(candidate, Flux2SparseKVDelta):
+                self.accepted_cache = candidate
             self.candidate_cache = None
             self.accepted_cache_generation += 1
 
     def begin_model_evaluation(self) -> None:
         self.candidate_cache = None
 
-    def set_candidate_cache(self, cache: Flux2KVCache) -> None:
+    def set_candidate_cache(self, cache: Flux2KVCache | Flux2SparseKVDelta) -> None:
         if self.cleared:
             raise RuntimeError("SpotEdit cannot retain a K/V cache on a cleared run state.")
         self.candidate_cache = cache

@@ -15,11 +15,25 @@ from .state import SpotEditRunState
 
 
 @dataclass(frozen=True)
+class Flux2KVSegment:
+    key: torch.Tensor
+    value: torch.Tensor
+
+
+@dataclass(frozen=True)
 class Flux2LayerKV:
     block_type: str
     block_index: int
-    key: torch.Tensor
-    value: torch.Tensor
+    dynamic: Flux2KVSegment
+    reference: Flux2KVSegment
+
+    @property
+    def key(self) -> torch.Tensor:
+        return torch.cat((self.dynamic.key, self.reference.key), dim=2)
+
+    @property
+    def value(self) -> torch.Tensor:
+        return torch.cat((self.dynamic.value, self.reference.value), dim=2)
 
 
 @dataclass(frozen=True)
@@ -35,6 +49,7 @@ class Flux2KVMetadata:
     reference_token_counts: tuple[int, ...]
     generated_geometry: tuple[int, int]
     reference_geometries: tuple[tuple[int, int], ...]
+    reference_snapshots: tuple[torch.Tensor, ...]
     reference_method: str
     image_ids: torch.Tensor
     text_ids: torch.Tensor
@@ -54,6 +69,11 @@ class Flux2KVMetadata:
             and self.reference_token_counts == other.reference_token_counts
             and self.generated_geometry == other.generated_geometry
             and self.reference_geometries == other.reference_geometries
+            and len(self.reference_snapshots) == len(other.reference_snapshots)
+            and all(
+                torch.equal(left, right)
+                for left, right in zip(self.reference_snapshots, other.reference_snapshots)
+            )
             and self.reference_method == other.reference_method
             and self.source_shape == other.source_shape
             and self.source_id == other.source_id
@@ -66,6 +86,24 @@ class Flux2KVMetadata:
 class Flux2KVCache:
     metadata: Flux2KVMetadata
     layers: tuple[Flux2LayerKV, ...]
+
+
+@dataclass(frozen=True)
+class Flux2LayerKVDelta:
+    block_type: str
+    block_index: int
+    text: Flux2KVSegment
+    active: Flux2KVSegment
+
+
+@dataclass(frozen=True)
+class Flux2SparseKVDelta:
+    metadata: Flux2KVMetadata
+    base_cache: Flux2KVCache
+    base_generation: int
+    active_indices: torch.Tensor
+    reference_layers: tuple[Flux2KVSegment, ...]
+    layers: tuple[Flux2LayerKVDelta, ...]
 
 
 @dataclass(frozen=True)
@@ -86,7 +124,7 @@ class Flux2SparseDoubleResult:
     text_hidden: torch.Tensor
     active_image_hidden: torch.Tensor
     active_indices: torch.Tensor
-    candidate_cache: Flux2KVCache
+    candidate_cache: Flux2SparseKVDelta
     stats: Flux2SparseDoubleStats
     vector: torch.Tensor
     query_pe: torch.Tensor
@@ -106,13 +144,207 @@ class Flux2SparseSingleStats:
 class Flux2SparseTransformerResult:
     active_indices: torch.Tensor
     active_velocity_tokens: torch.Tensor
-    candidate_cache: Flux2KVCache
+    candidate_cache: Flux2SparseKVDelta
     double_stats: Flux2SparseDoubleStats
     single_stats: Flux2SparseSingleStats
 
 
 class Flux2CacheMismatch(ValueError):
     pass
+
+
+class Flux2SparseCommitFatal(RuntimeError):
+    pass
+
+
+def _sparse_delta_preflight(
+    accepted: Flux2KVCache,
+    delta: Flux2SparseKVDelta,
+    accepted_generation: int,
+) -> tuple[int, torch.Tensor]:
+    if delta.base_cache is not accepted:
+        raise ValueError("SpotEdit sparse K/V delta base cache identity changed before promotion.")
+    if delta.base_generation != accepted_generation:
+        raise ValueError(
+            "SpotEdit sparse K/V delta base generation changed before promotion; "
+            f"expected {delta.base_generation}, observed {accepted_generation}."
+        )
+    if delta.metadata is not accepted.metadata:
+        raise ValueError("SpotEdit sparse K/V delta metadata identity changed before promotion.")
+    if len(delta.layers) != len(accepted.layers):
+        raise ValueError(
+            "SpotEdit sparse K/V delta layer count is incomplete; "
+            f"expected {len(accepted.layers)}, observed {len(delta.layers)}."
+        )
+    if len(delta.reference_layers) != len(accepted.layers):
+        raise ValueError("SpotEdit sparse K/V delta reference layer count is incomplete.")
+
+    active = delta.active_indices
+    generated_tokens = accepted.metadata.generated_token_count
+    text_tokens = accepted.metadata.text_token_count
+    if active.ndim != 1 or active.dtype != torch.long or active.device != accepted.metadata.device:
+        raise ValueError(
+            "SpotEdit sparse K/V delta active indices have invalid shape/dtype/device; "
+            f"observed {tuple(active.shape)}/{active.dtype}/{active.device}."
+        )
+    if active.numel() == 0:
+        raise ValueError("SpotEdit sparse K/V delta requires at least one active generated token.")
+    if not bool(torch.all(active[1:] > active[:-1])):
+        raise ValueError("SpotEdit sparse K/V delta active indices must be sorted and unique.")
+    if int(active[0]) < 0 or int(active[-1]) >= generated_tokens:
+        raise ValueError("SpotEdit sparse K/V delta active indices are out of range.")
+    global_active = active + text_tokens
+
+    for accepted_layer, reference, layer_delta in zip(
+        accepted.layers,
+        delta.reference_layers,
+        delta.layers,
+    ):
+        identity = (accepted_layer.block_type, accepted_layer.block_index)
+        if (layer_delta.block_type, layer_delta.block_index) != identity:
+            raise ValueError(
+                "SpotEdit sparse K/V delta layer order changed before promotion; "
+                f"expected {identity}, observed "
+                f"{(layer_delta.block_type, layer_delta.block_index)}."
+            )
+        if reference is not accepted_layer.reference:
+            raise ValueError(
+                f"SpotEdit sparse K/V delta reference identity changed for {identity}."
+            )
+        dynamic = accepted_layer.dynamic
+        expected_text = (
+            dynamic.key.shape[0],
+            dynamic.key.shape[1],
+            text_tokens,
+            dynamic.key.shape[3],
+        )
+        expected_active = (
+            dynamic.key.shape[0],
+            dynamic.key.shape[1],
+            active.numel(),
+            dynamic.key.shape[3],
+        )
+        if dynamic.key.shape[2] != text_tokens + generated_tokens:
+            raise ValueError(f"SpotEdit accepted dynamic K/V shape changed for {identity}.")
+        for name, segment, expected in (
+            ("text", layer_delta.text, expected_text),
+            ("active", layer_delta.active, expected_active),
+        ):
+            if segment.key.shape != expected or segment.value.shape != expected:
+                raise ValueError(
+                    f"SpotEdit sparse K/V delta {name} shape is invalid for {identity}; "
+                    f"expected {expected}, observed "
+                    f"{tuple(segment.key.shape)}/{tuple(segment.value.shape)}."
+                )
+            for tensor_name, tensor in (("key", segment.key), ("value", segment.value)):
+                if tensor.dtype != dynamic.key.dtype or tensor.device != dynamic.key.device:
+                    raise ValueError(
+                        f"SpotEdit sparse K/V delta {name} {tensor_name} dtype/device "
+                        f"is invalid for {identity}."
+                    )
+                if tensor.untyped_storage().data_ptr() in (
+                    dynamic.key.untyped_storage().data_ptr(),
+                    dynamic.value.untyped_storage().data_ptr(),
+                    reference.key.untyped_storage().data_ptr(),
+                    reference.value.untyped_storage().data_ptr(),
+                ):
+                    raise ValueError(
+                        f"SpotEdit sparse K/V delta {name} {tensor_name} is not owned for {identity}."
+                    )
+    return text_tokens, global_active
+
+
+def _build_sparse_rollback_journal(
+    accepted: Flux2KVCache,
+    global_active: torch.Tensor,
+    text_tokens: int,
+) -> tuple[Flux2LayerKVDelta, ...]:
+    return tuple(
+        Flux2LayerKVDelta(
+            layer.block_type,
+            layer.block_index,
+            Flux2KVSegment(
+                layer.dynamic.key[:, :, :text_tokens].detach().clone(),
+                layer.dynamic.value[:, :, :text_tokens].detach().clone(),
+            ),
+            Flux2KVSegment(
+                layer.dynamic.key.index_select(2, global_active).detach().clone(),
+                layer.dynamic.value.index_select(2, global_active).detach().clone(),
+            ),
+        )
+        for layer in accepted.layers
+    )
+
+
+def _write_sparse_delta_layer(
+    accepted_layer: Flux2LayerKV,
+    layer_delta: Flux2LayerKVDelta,
+    global_active: torch.Tensor,
+    text_tokens: int,
+) -> None:
+    accepted_layer.dynamic.key[:, :, :text_tokens].copy_(layer_delta.text.key)
+    accepted_layer.dynamic.value[:, :, :text_tokens].copy_(layer_delta.text.value)
+    accepted_layer.dynamic.key.index_copy_(2, global_active, layer_delta.active.key)
+    accepted_layer.dynamic.value.index_copy_(2, global_active, layer_delta.active.value)
+
+
+def _restore_sparse_delta_layer(
+    accepted_layer: Flux2LayerKV,
+    journal_layer: Flux2LayerKVDelta,
+    global_active: torch.Tensor,
+    text_tokens: int,
+) -> None:
+    _write_sparse_delta_layer(
+        accepted_layer,
+        journal_layer,
+        global_active,
+        text_tokens,
+    )
+
+
+def _synchronize_sparse_commit(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+@torch.inference_mode()
+def commit_sparse_kv_delta(
+    accepted: Flux2KVCache,
+    delta: Flux2SparseKVDelta,
+    accepted_generation: int,
+) -> Flux2KVCache:
+    text_tokens, global_active = _sparse_delta_preflight(
+        accepted,
+        delta,
+        accepted_generation,
+    )
+    journal = _build_sparse_rollback_journal(accepted, global_active, text_tokens)
+    try:
+        for accepted_layer, layer_delta in zip(accepted.layers, delta.layers):
+            _write_sparse_delta_layer(
+                accepted_layer,
+                layer_delta,
+                global_active,
+                text_tokens,
+            )
+        _synchronize_sparse_commit(accepted.metadata.device)
+    except Exception:
+        try:
+            for accepted_layer, journal_layer in zip(accepted.layers, journal):
+                _restore_sparse_delta_layer(
+                    accepted_layer,
+                    journal_layer,
+                    global_active,
+                    text_tokens,
+                )
+            _synchronize_sparse_commit(accepted.metadata.device)
+        except Exception as rollback_error:
+            raise Flux2SparseCommitFatal(
+                "SpotEdit sparse K/V delta commit failed and rollback could not restore "
+                "the accepted cache."
+            ) from rollback_error
+        raise
+    return accepted
 
 
 @dataclass(frozen=True)
@@ -139,6 +371,7 @@ def _cache_attention(
     layers: list[Flux2LayerKV],
     block_type: str,
     block_index: int,
+    dynamic_token_count: int,
 ) -> torch.Tensor:
     if pe is not None:
         q, k = flux_math.apply_rope(q, k, pe)
@@ -146,8 +379,14 @@ def _cache_attention(
         Flux2LayerKV(
             block_type=block_type,
             block_index=block_index,
-            key=k.detach().clone(),
-            value=v.detach().clone(),
+            dynamic=Flux2KVSegment(
+                key=k[:, :, :dynamic_token_count].detach().clone(),
+                value=v[:, :, :dynamic_token_count].detach().clone(),
+            ),
+            reference=Flux2KVSegment(
+                key=k[:, :, dynamic_token_count:].detach().clone(),
+                value=v[:, :, dynamic_token_count:].detach().clone(),
+            ),
         )
     )
     return flux_math.optimized_attention(
@@ -171,6 +410,7 @@ def _double_block_full_with_cache(
     transformer_options,
     layers,
     block_index,
+    dynamic_token_count,
     **extra_kwargs,
 ):
     modulation_dims_img = extra_kwargs.get("modulation_dims_img")
@@ -236,6 +476,7 @@ def _double_block_full_with_cache(
         layers,
         "double",
         block_index,
+        dynamic_token_count,
     )
     for patch in transformer_patches.get("attn1_output_patch", ()):
         attn = patch(attn, extra_options)
@@ -293,6 +534,7 @@ def _single_block_full_with_cache(
     transformer_options,
     layers,
     block_index,
+    dynamic_token_count,
     **extra_kwargs,
 ):
     modulation_dims = extra_kwargs.get("modulation_dims")
@@ -343,6 +585,7 @@ def _single_block_full_with_cache(
         layers,
         "single",
         block_index,
+        dynamic_token_count,
     )
     for patch in transformer_patches.get("attn1_output_patch", ()):
         attn = patch(attn, extra_options)
@@ -428,6 +671,20 @@ def _validate_sparse_accepted_cache(
             "generated geometry",
         ),
         (metadata.reference_geometries == observed_references, "reference geometry"),
+        (
+            len(metadata.reference_snapshots) == len(ref_latents or ())
+            and all(
+                snapshot.shape == reference.shape
+                and snapshot.dtype == reference.dtype
+                and snapshot.device == reference.device
+                and torch.equal(snapshot, reference)
+                for snapshot, reference in zip(
+                    metadata.reference_snapshots,
+                    ref_latents or (),
+                )
+            ),
+            "reference identity/content",
+        ),
         (metadata.reference_method == reference_method, "reference placement"),
         (metadata.source_shape == run_state.source_shape, "source shape"),
         (
@@ -441,6 +698,35 @@ def _validate_sparse_accepted_cache(
     expected_layers = len(model.double_blocks) + len(model.single_blocks)
     if len(accepted.layers) != expected_layers:
         failures.append("layer count")
+    dynamic_tokens = context.shape[1] + prepared.generated_token_count
+    reference_tokens = sum(prepared.reference_token_counts)
+    for layer in accepted.layers:
+        expected_dynamic_shape = (
+            x.shape[0],
+            model.num_heads,
+            dynamic_tokens,
+            model.hidden_size // model.num_heads,
+        )
+        expected_reference_shape = (
+            x.shape[0],
+            model.num_heads,
+            reference_tokens,
+            model.hidden_size // model.num_heads,
+        )
+        if (
+            layer.dynamic.key.shape != expected_dynamic_shape
+            or layer.dynamic.value.shape != expected_dynamic_shape
+        ):
+            failures.append(
+                f"{layer.block_type} block {layer.block_index} dynamic K/V shape"
+            )
+        if (
+            layer.reference.key.shape != expected_reference_shape
+            or layer.reference.value.shape != expected_reference_shape
+        ):
+            failures.append(
+                f"{layer.block_type} block {layer.block_index} reference K/V shape"
+            )
     if failures:
         raise Flux2CacheMismatch(
             "SpotEdit accepted K/V cache is incompatible with the sparse call: "
@@ -448,6 +734,21 @@ def _validate_sparse_accepted_cache(
             + "."
         )
     return accepted
+
+
+def _reconstruct_sparse_dynamic_kv(
+    accepted_layer: Flux2LayerKV,
+    layer_delta: Flux2LayerKVDelta,
+    global_active: torch.Tensor,
+) -> Flux2KVSegment:
+    dynamic_k = accepted_layer.dynamic.key.detach().clone()
+    dynamic_v = accepted_layer.dynamic.value.detach().clone()
+    text_tokens = layer_delta.text.key.shape[2]
+    dynamic_k[:, :, :text_tokens] = layer_delta.text.key
+    dynamic_v[:, :, :text_tokens] = layer_delta.text.value
+    dynamic_k.index_copy_(2, global_active, layer_delta.active.key)
+    dynamic_v.index_copy_(2, global_active, layer_delta.active.value)
+    return Flux2KVSegment(dynamic_k, dynamic_v)
 
 
 def _sparse_double_block(
@@ -520,13 +821,26 @@ def _sparse_double_block(
 
     q = flux_math.apply_rope1(q, query_pe)
     fresh_k = flux_math.apply_rope1(fresh_k, query_pe)
-    full_k = accepted_layer.key.detach().clone()
-    full_v = accepted_layer.value.detach().clone()
-    full_k[:, :, :text_tokens] = fresh_k[:, :, :text_tokens]
-    full_v[:, :, :text_tokens] = fresh_v[:, :, :text_tokens]
     global_active = active_indices + text_tokens
-    full_k.index_copy_(2, global_active, fresh_k[:, :, text_tokens:])
-    full_v.index_copy_(2, global_active, fresh_v[:, :, text_tokens:])
+    layer_delta = Flux2LayerKVDelta(
+        "double",
+        block_index,
+        Flux2KVSegment(
+            fresh_k[:, :, :text_tokens].detach().clone(),
+            fresh_v[:, :, :text_tokens].detach().clone(),
+        ),
+        Flux2KVSegment(
+            fresh_k[:, :, text_tokens:].detach().clone(),
+            fresh_v[:, :, text_tokens:].detach().clone(),
+        ),
+    )
+    dynamic = _reconstruct_sparse_dynamic_kv(
+        accepted_layer,
+        layer_delta,
+        global_active,
+    )
+    full_k = torch.cat((dynamic.key, accepted_layer.reference.key), dim=2)
+    full_v = torch.cat((dynamic.value, accepted_layer.reference.value), dim=2)
 
     stats["query_lengths"].append(q.shape[2])
     stats["key_value_lengths"].append(full_k.shape[2])
@@ -577,7 +891,7 @@ def _sparse_double_block(
     )
     if txt.dtype == torch.float16:
         txt = torch.nan_to_num(txt, nan=0.0, posinf=65504, neginf=-65504)
-    return img, txt, Flux2LayerKV("double", block_index, full_k, full_v)
+    return img, txt, layer_delta
 
 
 def prepare_flux2_full_pass_inputs(
@@ -824,10 +1138,14 @@ def sparse_double_blocks_forward(
             "SpotEdit sparse double cache is incomplete; "
             f"expected {len(model.double_blocks)}, observed {len(candidate_double)}."
         )
-    candidate_layers = tuple(candidate_double) + tuple(
-        layer for layer in accepted.layers if layer.block_type == "single"
+    candidate_cache = Flux2SparseKVDelta(
+        metadata=accepted.metadata,
+        base_cache=accepted,
+        base_generation=run_state.accepted_cache_generation,
+        active_indices=active,
+        reference_layers=tuple(layer.reference for layer in accepted.layers),
+        layers=tuple(candidate_double),
     )
-    candidate_cache = Flux2KVCache(accepted.metadata, candidate_layers)
     reference_tokens = sum(prepared.reference_token_counts)
     return Flux2SparseDoubleResult(
         text_hidden=txt,
@@ -904,13 +1222,26 @@ def _sparse_single_block(
 
     q = flux_math.apply_rope1(q, query_pe)
     fresh_k = flux_math.apply_rope1(fresh_k, query_pe)
-    full_k = accepted_layer.key.detach().clone()
-    full_v = accepted_layer.value.detach().clone()
-    full_k[:, :, :text_tokens] = fresh_k[:, :, :text_tokens]
-    full_v[:, :, :text_tokens] = fresh_v[:, :, :text_tokens]
     global_active = active_indices + text_tokens
-    full_k.index_copy_(2, global_active, fresh_k[:, :, text_tokens:])
-    full_v.index_copy_(2, global_active, fresh_v[:, :, text_tokens:])
+    layer_delta = Flux2LayerKVDelta(
+        "single",
+        block_index,
+        Flux2KVSegment(
+            fresh_k[:, :, :text_tokens].detach().clone(),
+            fresh_v[:, :, :text_tokens].detach().clone(),
+        ),
+        Flux2KVSegment(
+            fresh_k[:, :, text_tokens:].detach().clone(),
+            fresh_v[:, :, text_tokens:].detach().clone(),
+        ),
+    )
+    dynamic = _reconstruct_sparse_dynamic_kv(
+        accepted_layer,
+        layer_delta,
+        global_active,
+    )
+    full_k = torch.cat((dynamic.key, accepted_layer.reference.key), dim=2)
+    full_v = torch.cat((dynamic.value, accepted_layer.reference.value), dim=2)
 
     stats["query_lengths"].append(q.shape[2])
     stats["key_value_lengths"].append(full_k.shape[2])
@@ -936,7 +1267,7 @@ def _sparse_single_block(
     hidden += apply_mod(output, mod.gate, None, modulation_dims)
     if hidden.dtype == torch.float16:
         hidden = torch.nan_to_num(hidden, nan=0.0, posinf=65504, neginf=-65504)
-    return hidden, Flux2LayerKV("single", block_index, full_k, full_v)
+    return hidden, layer_delta
 
 
 def sparse_transformer_forward(
@@ -1034,9 +1365,7 @@ def sparse_transformer_forward(
             f"expected {len(model.single_blocks)}, observed {len(candidate_single)}. "
             "A dit replacement must compose the supplied original_block."
         )
-    double_layers = tuple(
-        layer for layer in double_result.candidate_cache.layers if layer.block_type == "double"
-    )
+    double_layers = double_result.candidate_cache.layers
     candidate_layers = double_layers + tuple(candidate_single)
     expected_layers = len(model.double_blocks) + len(model.single_blocks)
     if len(candidate_layers) != expected_layers:
@@ -1044,7 +1373,14 @@ def sparse_transformer_forward(
             "SpotEdit complete sparse cache is incomplete; "
             f"expected {expected_layers}, observed {len(candidate_layers)}."
         )
-    candidate_cache = Flux2KVCache(accepted.metadata, candidate_layers)
+    candidate_cache = Flux2SparseKVDelta(
+        metadata=accepted.metadata,
+        base_cache=accepted,
+        base_generation=run_state.accepted_cache_generation,
+        active_indices=double_result.active_indices,
+        reference_layers=double_result.candidate_cache.reference_layers,
+        layers=candidate_layers,
+    )
     active_hidden = hidden[:, context.shape[1] :]
     active_velocity = model.final_layer(active_hidden, double_result.vector)
     single_stats = Flux2SparseSingleStats(
@@ -1178,6 +1514,7 @@ def full_pass_flux2_forward(
                     transformer_options=current.get("transformer_options", {}),
                     layers=cache_layers,
                     block_index=block_index,
+                    dynamic_token_count=context.shape[1] + prepared.generated_token_count,
                 )
 
             if existing is not None:
@@ -1198,6 +1535,7 @@ def full_pass_flux2_forward(
                     transformer_options=current.get("transformer_options", {}),
                     layers=cache_layers,
                     block_index=block_index,
+                    dynamic_token_count=context.shape[1] + prepared.generated_token_count,
                 )
 
             if existing is not None:
@@ -1252,7 +1590,7 @@ def full_pass_flux2_forward(
         pw=model.patch_size,
     )[:, :, : prepared.original_height, : prepared.original_width]
     if run_state is not None:
-        first_key = cache_layers[0].key
+        first_key = cache_layers[0].dynamic.key
         metadata = Flux2KVMetadata(
             run_id=run_state.run_id,
             model_id=id(model),
@@ -1271,6 +1609,10 @@ def full_pass_flux2_forward(
             generated_geometry=(prepared.generated_height, prepared.generated_width),
             reference_geometries=tuple(
                 (int(reference.shape[-2]), int(reference.shape[-1]))
+                for reference in (ref_latents or ())
+            ),
+            reference_snapshots=tuple(
+                reference.detach().clone()
                 for reference in (ref_latents or ())
             ),
             reference_method=ref_latents_method,
