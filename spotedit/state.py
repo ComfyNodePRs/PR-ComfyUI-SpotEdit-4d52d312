@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING
 from uuid import UUID, uuid4
 
 import torch
+
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .flux2_native import Flux2KVCache, Flux2SparseKVDelta
@@ -75,6 +79,17 @@ class SpotEditRunState:
                 self.accepted_cache = candidate
             self.candidate_cache = None
             self.accepted_cache_generation += 1
+        if self.evaluation_history:
+            evaluation = self.evaluation_history[-1]
+            if evaluation.step_index == int(step):
+                logger.info(
+                    "SpotEdit step %d: %s E=%d/%d reuse=%d",
+                    evaluation.step_index,
+                    evaluation.mode,
+                    evaluation.active_tokens,
+                    evaluation.generated_tokens,
+                    evaluation.reused_tokens,
+                )
 
     def begin_model_evaluation(self) -> None:
         self.candidate_cache = None
