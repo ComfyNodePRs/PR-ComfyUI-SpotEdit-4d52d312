@@ -154,12 +154,22 @@ def _source_cache_key(
     vae: comfy.sd.VAE,
     source: torch.Tensor,
 ) -> tuple[Any, ...]:
+    source_id = id(source)
+    owned_source_id = state.run_metadata.get("source_id")
+    if owned_source_id is not None and owned_source_id != source_id:
+        raise ValueError(
+            "SpotEdit token-LPIPS source does not match the owned source snapshot "
+            f"for this run; expected identity {owned_source_id}, observed {source_id}."
+        )
+    source_version = None if source.is_inference() else source._version
     return (
         state.run_id,
-        id(source),
+        source_id,
         source.untyped_storage().data_ptr(),
-        source._version,
+        source_version,
         tuple(source.shape),
+        source.dtype,
+        str(source.device),
         id(vae),
         str(vae.device),
         vae.vae_dtype,
